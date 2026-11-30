@@ -9026,13 +9026,14 @@ function ventiChime(){
     o.connect(g); g.connect(ac.destination); o.start(t0 + d); o.stop(t0 + d + 0.95);
   });
 }
-function ventiOwnerAlert(title, body){
+function ventiOwnerAlert(title, body, tag){
   ventiToast(title, body);
   let sistema = false;
-  // Con permiso, siempre sale como notificación del celular: así suena el tono de notificación del teléfono
+  // Con permiso, siempre sale como notificación del celular: así suena el tono de notificación del teléfono.
+  // Con `tag` (un pedido), si el aviso del servidor ya lo mostró, el celular lo reemplaza en vez de repetirlo.
   try {
     if('Notification' in window && Notification.permission === 'granted'){
-      const opts = { body, icon: 'icon-192.png', badge: 'icon-192.png', tag: 'venti-' + Date.now(), renotify: true, silent: false, vibrate: [200, 100, 200] };
+      const opts = { body, icon: 'icon-192.png', badge: 'icon-192.png', tag: tag || ('venti-' + Date.now()), renotify: true, silent: false, vibrate: [200, 100, 200] };
       if(ventiOwnerSw) { ventiOwnerSw.showNotification(title, opts); sistema = true; }
       else { new Notification(title, opts); sistema = true; }
     }
@@ -9070,8 +9071,40 @@ async function ventiOwnerEnableAlerts(){
   if('Notification' in window && Notification.permission === 'denied'){
     await appAlert('El celular tiene bloqueados los avisos de esta página. Puedes activarlos en los ajustes del navegador. Mientras la app esté abierta igual verás y escucharás los avisos.', 'Avisos bloqueados');
   } else {
-    ventiToast('Avisos activados', ventiStaffMode ? 'Te avisaré cuando entre un pedido nuevo. Deja la app abierta o minimizada.' : 'Te avisaré cuando un trabajador cobre o entregue un pedido.');
+    const push = ventiStaffMode ? await ventiStaffPushRegister() : false;
+    ventiToast('Avisos activados', ventiStaffMode
+      ? (push ? 'Te avisaré cuando entre un pedido nuevo, aunque tengas la app cerrada.' : 'Te avisaré cuando entre un pedido nuevo. Deja la app abierta o minimizada.')
+      : 'Te avisaré cuando un trabajador cobre o entregue un pedido.');
   }
+}
+// ===== Avisos con la app cerrada (Firebase Cloud Messaging) =====
+// Clave pública de "Certificados de push web" de Firebase (Configuración del proyecto → Cloud Messaging). No es secreta.
+const VENTI_VAPID_KEY = 'BAgfzOyJfjN3KCvtdN5VLGeoJj3iR4fgJSvYU66k72MDpglUq3_Mto5aoySYl94v6bX2Ycdc2J8r48thNb6GX-0';
+async function ventiSha256Hex(s){
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+// Registra este celular para recibir los avisos del servidor. Si algo falta (iPhone sin instalar, sin permiso), sigue con los avisos de app abierta.
+async function ventiStaffPushRegister(){
+  try {
+    if(!VENTI_VAPID_KEY || !ventiStaffMode || !db || !auth || !auth.currentUser) return false;
+    if(!('serviceWorker' in navigator) || !('Notification' in window) || Notification.permission !== 'granted') return false;
+    const reg = await navigator.serviceWorker.ready;
+    const appMod = await import('https://www.gstatic.com/firebasejs/12.19.0/firebase-app.js');
+    const msgMod = await import('https://www.gstatic.com/firebasejs/12.19.0/firebase-messaging.js');
+    if(!(await msgMod.isSupported())) return false;
+    const token = await msgMod.getToken(msgMod.getMessaging(appMod.getApp()), { vapidKey: VENTI_VAPID_KEY, serviceWorkerRegistration: reg });
+    if(!token) return false;
+    const id = await ventiSha256Hex(token);
+    await setDoc(doc(db, 'pushTokens', id), { token, role: 'staff', tenantId: ventiStaffMode.tenantId, email: ventiStaffMode.email,
+      uid: auth.currentUser.uid, updatedAt: serverTimestamp() });
+    try { localStorage.setItem('venti-push-id', id); } catch(_){}
+    return true;
+  } catch(e){ console.warn('Sin avisos con la app cerrada', e); return false; }
+}
+// Al cerrar sesión, este celular deja de recibir avisos de ese local.
+async function ventiStaffPushForget(){
+  try { const id = localStorage.getItem('venti-push-id'); if(id && db){ await deleteDoc(doc(db, 'pushTokens', id)); localStorage.removeItem('venti-push-id'); } } catch(_){}
 }
 // Celular del trabajador: aviso cuando entra un pedido nuevo por entregar (con la app abierta o minimizada)
 var ventiStaffPrevIds = null;
@@ -9084,7 +9117,7 @@ function ventiStaffWatchNew(list){
       const tipo = ventiOrderTypeLabel(o);
       const detalle = (o.items || []).slice(0, 3).map(i => `${i.qty}× ${i.name}`).join(', ') + ((o.items || []).length > 3 ? '…' : '');
       ventiOwnerAlert('Pedido nuevo ' + formatOrderNumber(o.orderNumber) + (tipo ? ' · ' + tipo : ''),
-        (o.customerName ? o.customerName + ' · ' : '') + (detalle || (n + ' productos')));
+        (o.customerName ? o.customerName + ' · ' : '') + (detalle || (n + ' productos')), 'venti-pedido-' + String(o.id).slice(0, 60));
     });
   }
   ventiStaffPrevIds = new Set(list.map(o => o.id));
@@ -9184,7 +9217,9 @@ function ventiEnterStaffMode(){
       ${ventiStaffMode.canCharge ? '<button type="button" data-sa-tab="charge" aria-pressed="false">Cobrar</button>' : ''}
     </nav>
     <main class="sa-main" id="sa-main"></main>`;
-  app.querySelector('#sa-logout').onclick = async () => { if(await appConfirm('¿Cerrar sesión?', 'Cerrar sesión')){ ventiStaffUnsubs.forEach(u => u()); await signOut(auth); location.reload(); } };
+  app.querySelector('#sa-logout').onclick = async () => { if(await appConfirm('¿Cerrar sesión?', 'Cerrar sesión')){ ventiStaffUnsubs.forEach(u => u()); await ventiStaffPushForget(); await signOut(auth); location.reload(); } };
+  // Si ya dio permiso antes, se renueva su registro de avisos al entrar (los registros cambian con el tiempo)
+  setTimeout(() => { ventiStaffPushRegister(); }, 3000);
   app.querySelector('.sa-tabs').onclick = (e) => { const b = e.target.closest('[data-sa-tab]'); if(!b) return; ventiStaffTab = b.dataset.saTab; app.querySelectorAll('[data-sa-tab]').forEach(x => x.setAttribute('aria-pressed', String(x === b))); ventiRenderStaff(); };
   app.querySelector('#sa-main').addEventListener('click', ventiStaffClick);
   app.querySelector('#sa-bell').onclick = ventiOwnerEnableAlerts;
