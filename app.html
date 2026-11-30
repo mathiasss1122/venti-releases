@@ -4688,6 +4688,11 @@ body.owner-app #owner-bar{ display:flex; align-items:center; gap:6px; padding:10
 #owner-bar button{ width:40px; height:40px; border:0; border-radius:12px; background:transparent; color:var(--sidebar-muted); display:grid; place-items:center; cursor:pointer; }
 #owner-bar button svg{ width:20px; height:20px; }
 #owner-bell[aria-pressed="true"]{ color:var(--mustard); }
+.sa-head-actions{ display:flex; gap:8px; }
+#sa-bell[aria-pressed="true"]{ color:var(--mustard); }
+#sa-bell[aria-pressed="false"]{ animation: saBellHint 1.6s ease-in-out 3; }
+@keyframes saBellHint{ 0%,100%{ transform:none; } 20%{ transform:rotate(-14deg); } 40%{ transform:rotate(12deg); } 60%{ transform:rotate(-6deg); } }
+@media (prefers-reduced-motion: reduce){ #sa-bell[aria-pressed="false"]{ animation:none; } }
 /* Lo que no aplica al dueño: cobrar, configurar y cambiar datos */
 body.owner-app nav.tabs button[data-view="pos-view"],
 body.owner-app #staff-tab-btn, body.owner-app .sidebar-footer, body.owner-app .sidebar-brand,
@@ -9001,24 +9006,33 @@ async function ventiOwnerLoadBackup(){
     deliveryOrders: data.deliveryOrders || [], insumos: data.insumos || [], activityLog: data.activityLog || [] };
 }
 // Avisos de los trabajadores: en pantalla, vibración, sonido y (con permiso) del sistema
+// Timbre de dos notas ("ding-dong"), por si el celular no deja usar las notificaciones del sistema
+function ventiChime(){
+  const ac = ventiOwnerAudio;
+  if(!ac) return;
+  const t0 = ac.currentTime;
+  [[1318.5, 0], [1046.5, 0.22]].forEach(([f, d]) => {
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = 'sine'; o.frequency.value = f;
+    g.gain.setValueAtTime(0.0001, t0 + d);
+    g.gain.exponentialRampToValueAtTime(0.5, t0 + d + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + d + 0.9);
+    o.connect(g); g.connect(ac.destination); o.start(t0 + d); o.stop(t0 + d + 0.95);
+  });
+}
 function ventiOwnerAlert(title, body){
   ventiToast(title, body);
-  try { if(navigator.vibrate) navigator.vibrate([120, 60, 120]); } catch(e){}
+  let sistema = false;
+  // Con permiso, siempre sale como notificación del celular: así suena el tono de notificación del teléfono
   try {
-    if(ventiOwnerAudio){
-      const o = ventiOwnerAudio.createOscillator(), g = ventiOwnerAudio.createGain();
-      o.frequency.value = 880; g.gain.setValueAtTime(0.0001, ventiOwnerAudio.currentTime);
-      g.gain.exponentialRampToValueAtTime(0.25, ventiOwnerAudio.currentTime + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0001, ventiOwnerAudio.currentTime + 0.35);
-      o.connect(g); g.connect(ventiOwnerAudio.destination); o.start(); o.stop(ventiOwnerAudio.currentTime + 0.36);
+    if('Notification' in window && Notification.permission === 'granted'){
+      const opts = { body, icon: 'icon-192.png', badge: 'icon-192.png', tag: 'venti-' + Date.now(), renotify: true, silent: false, vibrate: [200, 100, 200] };
+      if(ventiOwnerSw) { ventiOwnerSw.showNotification(title, opts); sistema = true; }
+      else { new Notification(title, opts); sistema = true; }
     }
   } catch(e){}
-  try {
-    if(document.visibilityState !== 'visible' && 'Notification' in window && Notification.permission === 'granted'){
-      if(ventiOwnerSw) ventiOwnerSw.showNotification(title, { body, icon: 'icon-192.png', badge: 'icon-192.png', tag: 'venti-' + Date.now() });
-      else new Notification(title, { body });
-    }
-  } catch(e){}
+  try { if(navigator.vibrate) navigator.vibrate([200, 100, 200]); } catch(e){}
+  try { if(!sistema) ventiChime(); } catch(e){}
 }
 function ventiOwnerWatchLive(list){
   if(ventiOwnerPrev){
@@ -9035,11 +9049,13 @@ function ventiOwnerWatchLive(list){
   ventiOwnerPrev = new Map(list.map(x => [x.id, { delivered: !!x.delivered }]));
 }
 function ventiOwnerBellSync(){
-  const b = $('#owner-bell');
-  if(!b) return;
   const on = 'Notification' in window && Notification.permission === 'granted' && !!ventiOwnerAudio;
-  b.setAttribute('aria-pressed', String(on));
-  b.title = on ? 'Avisos activados' : 'Activar avisos';
+  ['#owner-bell', '#sa-bell'].forEach(sel => {
+    const b = $(sel);
+    if(!b) return;
+    b.setAttribute('aria-pressed', String(on));
+    b.title = on ? 'Avisos activados' : 'Activar avisos';
+  });
 }
 async function ventiOwnerEnableAlerts(){
   try { if(!ventiOwnerAudio){ const AC = window.AudioContext || window.webkitAudioContext; if(AC) ventiOwnerAudio = new AC(); } if(ventiOwnerAudio && ventiOwnerAudio.state === 'suspended') await ventiOwnerAudio.resume(); } catch(e){}
@@ -9048,8 +9064,24 @@ async function ventiOwnerEnableAlerts(){
   if('Notification' in window && Notification.permission === 'denied'){
     await appAlert('El celular tiene bloqueados los avisos de esta página. Puedes activarlos en los ajustes del navegador. Mientras la app esté abierta igual verás y escucharás los avisos.', 'Avisos bloqueados');
   } else {
-    ventiToast('Avisos activados', 'Te avisaré cuando un trabajador cobre o entregue un pedido.');
+    ventiToast('Avisos activados', ventiStaffMode ? 'Te avisaré cuando entre un pedido nuevo. Deja la app abierta o minimizada.' : 'Te avisaré cuando un trabajador cobre o entregue un pedido.');
   }
+}
+// Celular del trabajador: aviso cuando entra un pedido nuevo por entregar (con la app abierta o minimizada)
+var ventiStaffPrevIds = null;
+function ventiStaffWatchNew(list){
+  if(ventiStaffPrevIds){
+    const me = ventiStaffMode && ventiStaffMode.email;
+    list.forEach(o => {
+      if(ventiStaffPrevIds.has(o.id) || o.delivered || (o.staffEmail && o.staffEmail === me)) return;
+      const n = (o.items || []).reduce((t, i) => t + (Number(i.qty) || 0), 0);
+      const tipo = ventiOrderTypeLabel(o);
+      const detalle = (o.items || []).slice(0, 3).map(i => `${i.qty}× ${i.name}`).join(', ') + ((o.items || []).length > 3 ? '…' : '');
+      ventiOwnerAlert('Pedido nuevo ' + formatOrderNumber(o.orderNumber) + (tipo ? ' · ' + tipo : ''),
+        (o.customerName ? o.customerName + ' · ' : '') + (detalle || (n + ' productos')));
+    });
+  }
+  ventiStaffPrevIds = new Set(list.map(o => o.id));
 }
 function ventiOwnerSetupUi(){
   if($('#owner-bar')) return;
@@ -9136,7 +9168,10 @@ function ventiEnterStaffMode(){
   app.innerHTML = `
     <header class="sa-head">
       <div><strong id="sa-shop">VENTI</strong><span>${escapeHtml(ventiStaffMode.name || ventiStaffMode.email)}</span></div>
+      <div class="sa-head-actions">
+      <button type="button" id="sa-bell" aria-pressed="false" aria-label="Activar avisos" title="Activar avisos"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg></button>
       <button type="button" id="sa-logout" aria-label="Cerrar sesión"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg></button>
+      </div>
     </header>
     <nav class="sa-tabs">
       <button type="button" data-sa-tab="orders" aria-pressed="true">Pedidos</button>
@@ -9146,6 +9181,11 @@ function ventiEnterStaffMode(){
   app.querySelector('#sa-logout').onclick = async () => { if(await appConfirm('¿Cerrar sesión?', 'Cerrar sesión')){ ventiStaffUnsubs.forEach(u => u()); await signOut(auth); location.reload(); } };
   app.querySelector('.sa-tabs').onclick = (e) => { const b = e.target.closest('[data-sa-tab]'); if(!b) return; ventiStaffTab = b.dataset.saTab; app.querySelectorAll('[data-sa-tab]').forEach(x => x.setAttribute('aria-pressed', String(x === b))); ventiRenderStaff(); };
   app.querySelector('#sa-main').addEventListener('click', ventiStaffClick);
+  app.querySelector('#sa-bell').onclick = ventiOwnerEnableAlerts;
+  // El sonido solo se puede preparar después de un toque: el primer toque en la app lo deja listo
+  app.addEventListener('pointerdown', () => { try { if(!ventiOwnerAudio){ const AC = window.AudioContext || window.webkitAudioContext; if(AC) ventiOwnerAudio = new AC(); } if(ventiOwnerAudio && ventiOwnerAudio.state === 'suspended') ventiOwnerAudio.resume(); } catch(e){} ventiOwnerBellSync(); }, { once: true });
+  ventiOwnerBellSync();
+  try { if('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').then(r => { ventiOwnerSw = r; }).catch(() => {}); } catch(e){}
   const tid = ventiStaffMode.tenantId;
   try {
     const savedBrand = JSON.parse(localStorage.getItem('venti-staff-brand:' + tid) || 'null');
@@ -9159,6 +9199,7 @@ function ventiEnterStaffMode(){
     ventiStaffOrders = [];
     snap.forEach(d => ventiStaffOrders.push({ id: d.id, ...d.data() }));
     ventiStaffOrders.sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
+    ventiStaffWatchNew(ventiStaffOrders);
     ventiRenderStaff();
   }, (err) => { $('#sa-main').innerHTML = '<div class="sa-empty">Sin acceso a los pedidos. Pide al dueño que revise tu permiso o la suscripción del local.</div>'; }));
   ventiStaffUnsubs.push(onSnapshot(doc(db, 'tenants', tid, 'live', 'menu'), (d) => { ventiStaffMenu = d.exists() ? (d.data().items || []) : []; if(ventiStaffTab === 'charge') ventiRenderStaff(); }, () => {}));
@@ -12844,7 +12885,7 @@ try {
 
 // ---- Términos y Condiciones / Política de Privacidad ----
 // Si cambia alguno de los documentos, se sube su versión y se vuelve a pedir la aceptación.
-const VENTI_LEGAL = { terms: '1.0', privacy: '1.0' };
+const VENTI_LEGAL = { terms: '1.1', privacy: '1.0' };
 const ventiLegalKey = (email) => 'venti-legal:' + String(email || '').trim().toLowerCase();
 function ventiLegalSync(){
   let ok = false;
