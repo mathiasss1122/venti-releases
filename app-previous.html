@@ -4847,6 +4847,8 @@ body.staff-mode #checkout-modal.is-success .modal{ width:auto; max-width:calc(10
 .invoice-choice .ic-label{ font-size:12.5px; font-weight:700; opacity:.75; margin-bottom:6px; }
 .invoice-choice .ic-options{ display:flex; gap:6px; flex-wrap:wrap; }
 .invoice-choice .ic-btn{ flex:1; min-width:96px; padding:8px 10px; border-radius:9px; border:1px solid var(--card-line, var(--line)); background:transparent; color:inherit; font:600 12.5px Inter, system-ui, sans-serif; cursor:pointer; }
+.invoice-choice .ic-btn:disabled{ opacity:.4; cursor:not-allowed; }
+.invoice-choice.ic-missing .ic-options{ border-radius:11px; box-shadow:0 0 0 2px var(--danger, #e5484d); }
 .invoice-choice .ic-btn.selected{ border-color:var(--accent, var(--brand, currentColor)); box-shadow:inset 0 0 0 1px var(--accent, var(--brand, currentColor)); }
 .ic-form{ display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:8px; }
 .ic-form select, .ic-form input{ width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--card-line, var(--line)); background:transparent; color:inherit; font:13px Inter, system-ui, sans-serif; box-sizing:border-box; }
@@ -5408,12 +5410,10 @@ body.staff-mode #checkout-modal.is-success .modal{ width:auto; max-width:calc(10
         </div>
         <div class="settings-title fiscal-sub">Firma electrónica (.p12)</div>
         <div class="settings-hint" id="fiscal-cert-line"></div>
-        <div class="settings-hint">Tu firma y su contraseña se envían directo al proveedor de facturación, que las guarda protegidas. VENTI no las guarda.</div>
+        <div class="settings-hint">Tu firma se sube directamente en la página del proveedor de facturación (Fiscalbase), no en VENTI. Así tu firma y su contraseña nunca pasan por VENTI.</div>
+        <div class="settings-hint">Cómo hacerlo: entra a Fiscalbase → <b>Ajustes → Firma electrónica</b> y sube tu archivo .p12 con su contraseña. Si te dieron un código para subirla desde tu equipo, ábrelo aquí:</div>
         <div class="fiscal-actions">
-          <input type="file" id="fiscal-p12-file" accept=".p12,.pfx">
-          <input type="password" id="fiscal-p12-pass" class="field" placeholder="Contraseña de la firma" autocomplete="off" maxlength="200">
-          <button type="button" id="fiscal-p12-btn" class="btn btn-secondary">Subir firma</button>
-          <span class="status-msg" id="fiscal-p12-status"></span>
+          <a class="btn btn-secondary" id="fiscal-p12-link" href="https://platform.fiscalbase.io/signature" target="_blank" rel="noopener noreferrer">Subir firma en Fiscalbase</a>
         </div>
       </div>
     </section>
@@ -7716,6 +7716,12 @@ async function confirmCheckout(){
   const { subtotal, discountAmount, taxRate, taxAmount, total, roundingAdjustment, invoiceError } = getCartTotals();
   // Factura electrónica: los datos se revisan ANTES de registrar la venta.
   let invoiceBuyer = null;
+  if(!ventiInvoiceChoice && ventiFiscalCanInvoice()){
+    // Con facturación activa no se cobra sin elegir: consumidor final o con datos
+    const box = $('#invoice-choice'); if(box) box.classList.add('ic-missing');
+    await appAlert('Antes de cobrar, elige si la factura es a Consumidor final o Con datos del cliente.', 'Factura');
+    return;
+  }
   if(ventiInvoiceChoice){
     if(invoiceError){ await appAlert(invoiceError, 'Factura'); return; }
     invoiceBuyer = await ventiInvoiceBuyerFrom('inv', ventiInvoiceChoice, Math.round(total * 100), selectedPayMethod);
@@ -12034,7 +12040,9 @@ function ventiFiscalRender(){
   $('#fiscal-iva').value = String((c.ivaRates && c.ivaRates.iva) || 15);
   $('#fiscal-prices-include').checked = c.pricesIncludeTax !== false;
   const cert = c.certificate;
-  let certText = 'Todavía no has subido tu firma electrónica.';
+  let certText = c.environment === 'sandbox'
+    ? 'En modo práctica no hace falta firma electrónica.'
+    : 'La firma se sube en Fiscalbase. Si falta o venció, las facturas no salen: revisa en Fiscalbase → Ajustes → Firma electrónica.';
   if(cert && cert.uploaded){
     const days = Math.ceil((new Date(cert.validUntil) - Date.now()) / 864e5);
     certText = `Firma de ${cert.holder || '—'}${cert.issuerName ? ' (' + cert.issuerName + ')' : ''} · vence el ${ventiFiscalDate(cert.validUntil)}`;
@@ -12046,12 +12054,20 @@ function ventiFiscalRender(){
     if(el.id !== 'fiscal-test-btn') el.disabled = !c.connected;
   });
 }
+var ventiFiscalUnsub = null;
 async function ventiFiscalInit(){
   ventiFiscalCfg = null;
   try {
     if(db && tenantId && !ventiOwnerMode){
       const snap = await getDoc(doc(db, 'tenants', tenantId, 'fiscal', 'config'));
       if(snap.exists()) ventiFiscalCfg = snap.data();
+      // En vivo: si el administrador conecta o activa la facturación con la caja abierta, se nota sin cerrar sesión
+      if(!ventiFiscalUnsub){
+        ventiFiscalUnsub = onSnapshot(doc(db, 'tenants', tenantId, 'fiscal', 'config'), (s) => {
+          ventiFiscalCfg = s.exists() ? s.data() : null;
+          ventiFiscalRender();
+        }, () => {});
+      }
     }
   } catch(_){ ventiFiscalCfg = null; } // sin permiso o sin conexión: la sección no aparece
   ventiFiscalRender();
@@ -12096,7 +12112,8 @@ function ventiFiscalSetup(){
       status.style.color = r.ok ? '' : 'var(--danger)'; status.textContent = r.message;
     } catch(e){ status.style.color = 'var(--danger)'; status.textContent = ventiFiscalErr(e); }
   });
-  $('#fiscal-p12-btn').addEventListener('click', async () => {
+  // La firma ya no se sube desde VENTI (Fiscalbase la recibe solo en su página): si el botón antiguo no existe, no se conecta nada.
+  if($('#fiscal-p12-btn')) $('#fiscal-p12-btn').addEventListener('click', async () => {
     const status = $('#fiscal-p12-status');
     const fileEl = $('#fiscal-p12-file'), passEl = $('#fiscal-p12-pass');
     const file = fileEl.files && fileEl.files[0];
@@ -12242,11 +12259,12 @@ function ventiInvoiceChoiceReset(){
   // Sin facturación activada desde el panel: el cobro es igual que siempre (no se muestra nada).
   const can = ventiFiscalCanInvoice();
   box.style.display = can ? '' : 'none';
-  if(can){
-    // Con facturación: toda venta lleva factura. Hasta $50 se propone consumidor final; más, con datos.
-    const menuTotal = getCartTotals().total;
-    ventiInvoiceChoice = menuTotal > VENTI_CF_MAX ? 'data' : 'cf';
-  }
+  // Con facturación: toda venta lleva factura y el cajero SIEMPRE elige (no viene nada marcado).
+  // Más de $50 no se puede como consumidor final: ese botón queda apagado.
+  const overCf = can && getCartTotals().total > VENTI_CF_MAX;
+  const cfBtn = $('#invoice-choice .ic-btn[data-inv="cf"]');
+  if(cfBtn){ cfBtn.disabled = overCf; cfBtn.title = overCf ? `Más de $${VENTI_CF_MAX}: se necesitan los datos del cliente.` : ''; }
+  box.classList.remove('ic-missing');
   $$('#invoice-choice .ic-btn[data-inv]').forEach(b => b.classList.toggle('selected', b.dataset.inv === ventiInvoiceChoice));
   $('#invoice-form').style.display = ventiInvoiceChoice === 'data' ? '' : 'none';
   ['idnumber', 'name', 'email', 'phone', 'address'].forEach(k => { const el = $('#inv-' + k); if(el){ el.value = ''; el.dataset.auto = ''; } });
@@ -12262,7 +12280,8 @@ function ventiInvoiceChoiceRefresh(){
   const note = $('#invoice-note');
   if(note){
     note.textContent = '';
-    if(ventiInvoiceChoice && t.invoiceError) note.textContent = t.invoiceError;
+    if(!ventiInvoiceChoice && ventiFiscalCanInvoice()) note.textContent = 'Elige cómo va la factura: Consumidor final o Con datos.';
+    else if(ventiInvoiceChoice && t.invoiceError) note.textContent = t.invoiceError;
     else if(ventiInvoiceChoice && t.roundingAdjustment > 0) note.textContent = `Para que la factura cuadre exacto con el SRI, el total baja ${money(t.roundingAdjustment)} (el cliente paga ${money(t.total)}).`;
     else if(ventiInvoiceChoice === 'cf' && t.total > VENTI_CF_MAX) note.textContent = `Más de $${VENTI_CF_MAX}: se necesitan los datos del cliente.`;
   }
