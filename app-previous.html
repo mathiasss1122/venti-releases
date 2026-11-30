@@ -12298,6 +12298,7 @@ function ventiInvoiceSetupCheckout(){
   $$('.pay-btn').forEach(b => b.addEventListener('click', () => ventiCardRowSync('inv', ventiInvoiceChoice ? b.dataset.method : null)));
   $$('#invoice-choice .ic-btn[data-inv]').forEach(btn => btn.addEventListener('click', () => {
     ventiInvoiceChoice = btn.dataset.inv;
+    box.classList.remove('ic-missing');
     $$('#invoice-choice .ic-btn[data-inv]').forEach(b => b.classList.toggle('selected', b === btn));
     $('#invoice-form').style.display = ventiInvoiceChoice === 'data' ? '' : 'none';
     ventiInvoiceChoiceRefresh();
