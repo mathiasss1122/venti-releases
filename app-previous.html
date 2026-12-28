@@ -7752,7 +7752,8 @@ async function confirmCheckout(){
   ventiPendingDeliveryInfo = null;
   if(invoiceBuyer) order.invoice = { status: 'sending' };
   // La factura se imprime sola apenas el SRI la autorice (queda guardado en el pedido por si se cierra el POS).
-  if(invoiceBuyer && featurePrintingEnabled) order.printInvoiceWhenAuthorized = true;
+  // Se imprime aunque el local tenga apagada la impresión de tickets: la factura es obligatoria.
+  if(invoiceBuyer) order.printInvoiceWhenAuthorized = true;
   if(invoiceBuyer && selectedPayMethod === 'Tarjeta') order.cardMethod = ventiInvoiceCard.inv;
   ventiInvoiceChoice = null;
   let cashReceived = null, change = null;
@@ -12060,6 +12061,11 @@ function ventiFiscalRender(){
   if(!box) return;
   if(!c){ box.style.display = 'none'; return; }
   box.style.display = '';
+  // Con facturación activa se imprime la factura aunque los tickets estén apagados: se muestra dónde elegir la impresora y el papel.
+  if(ventiFiscalCanInvoice()){
+    const pb = $('#printer-select-box'), pw = $('#print-width-input')?.closest('.settings-box');
+    if(pb && window.electronAPI) pb.style.display = 'flex'; if(pw) pw.style.display = 'flex';
+  }
   const envLabel = c.environment === 'produccion' ? 'Real' : (c.environment === 'pruebas' ? 'Pruebas del SRI (sin validez tributaria)' : 'Práctica (sin validez tributaria)');
   const biz = c.providerBusiness || {};
   $('#fiscal-status-line').textContent = c.connected
@@ -12354,7 +12360,7 @@ async function ventiInvoiceStore(o, r){
     delete ventiInvoiceAutoPrint[o.id];
     o.printInvoiceWhenAuthorized = false;
     await saveOrdersData();
-    if(featurePrintingEnabled && !ventiOwnerMode) ventiInvoicePrint(o.invoice.invoiceId);
+    if(!ventiOwnerMode) ventiInvoicePrint(o.invoice.invoiceId); // aunque la impresión de tickets esté apagada
   } else if(['rejected', 'error'].includes(o.invoice.status)) delete ventiInvoiceAutoPrint[o.id];
 }
 function ventiInvoiceStatusHtml(o){
